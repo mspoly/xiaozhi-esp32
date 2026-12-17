@@ -1,5 +1,4 @@
 #include "wifi_board.h"
-#include "portal_settings.h"
 
 #include "display.h"
 #include "application.h"
@@ -57,7 +56,8 @@ void WifiBoard::StartNetwork() {
     WifiManagerConfig config;
     config.ssid_prefix = "Xiaozhi";
     config.language = Lang::CODE;
-    config.advanced_groups = MakeXiaozhiPortalSettings();
+    config.show_ota_config = true;
+    config.show_sleep_config = true;
 
     // Set a DHCP hostname so the router shows a friendly name instead of "espressif".
     // Uses the same "<prefix>-<last 2 MAC bytes>" scheme as the config AP SSID.
@@ -98,6 +98,13 @@ void WifiBoard::StartNetwork() {
 }
 
 void WifiBoard::TryWifiConnect() {
+    auto& wifi_manager = WifiManager::GetInstance();
+    if (wifi_manager.IsConnected()) {
+        ESP_LOGI(TAG, "WiFi already connected to %s, notifying immediately", wifi_manager.GetSsid().c_str());
+        OnNetworkEvent(NetworkEvent::Connected, wifi_manager.GetSsid());
+        return;
+    }
+
     auto& ssid_manager = SsidManager::GetInstance();
     bool have_ssid = !ssid_manager.GetSsidList().empty();
 
@@ -105,7 +112,8 @@ void WifiBoard::TryWifiConnect() {
         // Start connection attempt with timeout
         ESP_LOGI(TAG, "Starting WiFi connection attempt");
         esp_timer_start_once(connect_timer_, CONNECT_TIMEOUT_SEC * 1000000ULL);
-        WifiManager::GetInstance().StartStation();
+        wifi_manager.StopStation();
+        wifi_manager.StartStation();
     } else {
         // No SSID configured, enter config mode
         // Wait for the board version to be shown
@@ -346,8 +354,6 @@ std::string WifiBoard::GetDeviceStatusJson() {
         cJSON_AddNumberToObject(chip, "temperature", temp);
         cJSON_AddItemToObject(root, "chip", chip);
     }
-
-    AddSystemStatus(root);
 
     auto str = cJSON_PrintUnformatted(root);
     std::string result(str);

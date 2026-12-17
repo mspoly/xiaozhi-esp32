@@ -1,6 +1,7 @@
 #include "sdkconfig.h"
 
 #include <esp_heap_caps.h>
+#include <esp_timer.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -9,11 +10,11 @@
 #include <unistd.h>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 
 #include "esp_imgfx_color_convert.h"
 #include "esp_video_device.h"
 #include "esp_video_init.h"
-#include "esp_video_ioctl.h"
 #include "linux/videodev2.h"
 
 #include "board.h"
@@ -108,8 +109,7 @@ static void log_available_video_devices() {
 #define CAM_PRINT_FOURCC(pixelformat) (void)0;
 #endif  // CONFIG_XIAOZHI_ENABLE_CAMERA_DEBUG_MODE
 
-EspVideo::EspVideo(const esp_video_init_config_t& config,
-                   SensorOrientationCallback orientation_callback) {
+EspVideo::EspVideo(const esp_video_init_config_t& config) {
     if (esp_video_init(&config) != ESP_OK) {
         ESP_LOGE(TAG, "esp_video_init failed");
         return;
@@ -288,7 +288,10 @@ EspVideo::EspVideo(const esp_video_init_config_t& config,
         return;
     }
 
-    ConfigureOrientation(orientation_callback);
+#if CONFIG_XIAOZHI_CAMERA_MIRROR_CONFIGURED
+    SetHMirror(kConfiguredHMirror);
+    SetVFlip(kConfiguredVFlip);
+#endif
 
 #ifdef CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
     frame_.width = setformat.fmt.pix.height;
@@ -387,39 +390,12 @@ EspVideo::EspVideo(const esp_video_init_config_t& config,
 #endif  // CONFIG_ESP_VIDEO_ENABLE_ISP_VIDEO_DEVICE
 }
 
-void EspVideo::ConfigureOrientation(SensorOrientationCallback callback) {
-#if CONFIG_XIAOZHI_CAMERA_MIRROR_CONFIGURED
-    SetHMirror(kConfiguredHMirror);
-    SetVFlip(kConfiguredVFlip);
-    return;
-#endif
-
-    if (callback == nullptr) {
-        return;
-    }
-
-    esp_cam_sensor_id_t sensor_id = {};
-    struct v4l2_ext_control ctrl = {};
-    ctrl.id = ESP_CAM_SENSOR_IOC_G_CHIP_ID;
-    ctrl.size = sizeof(sensor_id);
-    ctrl.p_u8 = reinterpret_cast<uint8_t*>(&sensor_id);
-    struct v4l2_ext_controls ctrls = {};
-    ctrls.ctrl_class = V4L2_CTRL_CLASS_ESP_CAM_IOCTL;
-    ctrls.count = 1;
-    ctrls.controls = &ctrl;
-    if (ioctl(video_fd_, VIDIOC_G_EXT_CTRLS, &ctrls) != 0) {
-        ESP_LOGW(TAG, "Cannot read sensor ID; keeping sensor-native orientation");
-        return;
-    }
-
-    auto orientation = callback(sensor_id.pid);
-    if (orientation) {
-        SetHMirror(orientation->hmirror);
-        SetVFlip(orientation->vflip);
-    }
-}
-
 EspVideo::~EspVideo() {
+    std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
+    if (encoder_thread_.joinable())
+        encoder_thread_.join();
+    heap_caps_free(frame_.data);
+    frame_.data = nullptr;
     if (streaming_on_ && video_fd_ >= 0) {
         int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         ioctl(video_fd_, VIDIOC_STREAMOFF, &type);
@@ -442,7 +418,10 @@ void EspVideo::SetExplainUrl(const std::string& url, const std::string& token) {
     explain_token_ = token;
 }
 
-bool EspVideo::Capture() {
+bool EspVideo::Capture() { return CaptureFrame(true, 2); }
+
+bool EspVideo::CaptureFrame(bool preview, int discard_frames) {
+    std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
     if (encoder_thread_.joinable()) {
         encoder_thread_.join();
     }
@@ -453,7 +432,7 @@ bool EspVideo::Capture() {
         return false;
     }
 
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i <= discard_frames; i++) {
         struct v4l2_buffer buf = {};
         buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
@@ -461,7 +440,7 @@ bool EspVideo::Capture() {
             ESP_LOGE(TAG, "VIDIOC_DQBUF failed");
             return false;
         }
-        if (i == 2) {
+        if (i == discard_frames) {
             // 保存帧副本到PSRAM
             if (frame_.data) {
                 heap_caps_free(frame_.data);
@@ -804,6 +783,9 @@ bool EspVideo::Capture() {
         }
     }
 
+    if (!preview)
+        return true;
+
     // 显示预览图片
     auto display = Board::GetInstance().GetDisplay();
     if (display != nullptr) {
@@ -887,13 +869,8 @@ bool EspVideo::Capture() {
                 size_t out_height = 0;
                 size_t out_stride = 0;
 
-                // Decode only as large as the screen: a full-size HD frame needs a ~1.8 MB
-                // buffer, which fails while the previous preview is still held. The AI
-                // still receives the original frame_ in Explain().
-                esp_err_t ret = jpeg_to_image_fit(frame_.data, frame_.len,
-                                                  static_cast<size_t>(display->width()),
-                                                  static_cast<size_t>(display->height()), &out_data,
-                                                  &out_len, &out_width, &out_height, &out_stride);
+                esp_err_t ret = jpeg_to_image(frame_.data, frame_.len, &out_data, &out_len,
+                                              &out_width, &out_height, &out_stride);
                 if (ret != ESP_OK) {
                     ESP_LOGE(TAG, "Failed to decode JPEG image: %d (%s)", (int)ret,
                              esp_err_to_name(ret));
@@ -974,18 +951,15 @@ bool EspVideo::SetVFlip(bool enabled) {
  * @param question 要向AI提出的关于图像的问题，将作为表单字段发送
  * @return 成功时返回服务器的 JSON 响应，失败时返回可读错误信息
  *
- * @note 旧入口使用SetExplainUrl()配置，新入口显式接收本次调用的URL和token
+ * @note 调用此函数前必须先调用SetExplainUrl()设置服务器URL
  * @note 函数会等待之前的编码线程完成后再开始新的处理
  * @warning 如果摄像头缓冲区为空或网络连接失败，将返回错误信息
  */
 std::expected<std::string, std::string> EspVideo::Explain(const std::string& question) {
-    return Explain(question, explain_url_, explain_token_);
-}
-
-std::expected<std::string, std::string> EspVideo::Explain(const std::string& question,
-                                                          const std::string& url,
-                                                          const std::string& token) {
-    if (url.empty()) {
+    std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
+    if (!frame_.data || frame_.len == 0)
+        return std::unexpected("No camera frame captured");
+    if (explain_url_.empty()) {
         return std::unexpected("Image explain URL or token is not set");
     }
 
@@ -996,53 +970,153 @@ std::expected<std::string, std::string> EspVideo::Explain(const std::string& que
         return std::unexpected("Failed to create JPEG queue");
     }
 
-    // We spawn a thread to encode the image to JPEG using optimized encoder (cost about 500ms and
-    // 8KB SRAM)
-    encoder_thread_ = std::thread([this, jpeg_queue]() {
-        uint16_t w = frame_.width ? frame_.width : 320;
-        uint16_t h = frame_.height ? frame_.height : 240;
-        v4l2_pix_fmt_t enc_fmt = frame_.format;
-        bool ok = image_to_jpeg_cb(
-            frame_.data, frame_.len, w, h, enc_fmt, 80,
-            [](void* arg, size_t index, const void* data, size_t len) -> size_t {
-                auto jpeg_queue = static_cast<QueueHandle_t>(arg);
-                JpegChunk chunk = {.data = nullptr, .len = len};
-                if (index == 0 && data != nullptr && len > 0) {
-                    chunk.data = (uint8_t*)heap_caps_aligned_alloc(
-                        16, len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-                    if (chunk.data == nullptr) {
-                        ESP_LOGE(TAG, "Failed to allocate %zu bytes for JPEG chunk", len);
-                        chunk.len = 0;
+    auto log_memory = [](const char* stage) {
+        constexpr uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+        ESP_LOGI(
+            TAG,
+            "Photo memory: stage=%s, internal_free=%u, internal_min=%u, internal_largest=%u, "
+            "psram_free=%u",
+            stage, static_cast<unsigned>(heap_caps_get_free_size(internal)),
+            static_cast<unsigned>(heap_caps_get_minimum_free_size(internal)),
+            static_cast<unsigned>(heap_caps_get_largest_free_block(internal)),
+            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+    };
+    // Declared before the encoder and HTTP locals so every exit reports after
+    // their cleanup. The minimum is since boot, not a per-request minimum.
+    struct MemoryReport {
+        decltype(log_memory)& report;
+        ~MemoryReport() { report("request_done"); }
+    } memory_report{log_memory};
+    log_memory("encode_start");
+    bool encoded = false;
+    try {
+        encoder_thread_ = std::thread([this, jpeg_queue, &encoded]() {
+            uint16_t w = frame_.width ? frame_.width : 320;
+            uint16_t h = frame_.height ? frame_.height : 240;
+            v4l2_pix_fmt_t enc_fmt = frame_.format;
+            encoded = image_to_jpeg_cb(
+                frame_.data, frame_.len, w, h, enc_fmt, 80,
+                [](void* arg, size_t index, const void* data, size_t len) -> size_t {
+                    auto jpeg_queue = static_cast<QueueHandle_t>(arg);
+                    JpegChunk chunk = {.data = nullptr, .len = len};
+                    if (index == 0 && data != nullptr && len > 0) {
+                        chunk.data = (uint8_t*)heap_caps_aligned_alloc(
+                            16, len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                        if (chunk.data == nullptr) {
+                            ESP_LOGE(TAG, "Failed to allocate %zu bytes for JPEG chunk", len);
+                            chunk.len = 0;
+                        } else {
+                            memcpy(chunk.data, data, len);
+                        }
                     } else {
-                        memcpy(chunk.data, data, len);
+                        chunk.len = 0;  // Sentinel or error
                     }
-                } else {
-                    chunk.len = 0;  // Sentinel or error
-                }
+                    xQueueSend(jpeg_queue, &chunk, portMAX_DELAY);
+                    return len;
+                },
+                jpeg_queue);
+
+            if (!encoded) {
+                JpegChunk chunk = {.data = nullptr, .len = 0};
                 xQueueSend(jpeg_queue, &chunk, portMAX_DELAY);
-                return len;
-            },
-            jpeg_queue);
+            }
+        });
+    } catch (const std::exception&) {
+        vQueueDelete(jpeg_queue);
+        log_memory("encoder_task_failed");
+        return std::unexpected("Not enough memory to start the JPEG encoder");
+    }
 
-        if (!ok) {
-            JpegChunk chunk = {.data = nullptr, .len = 0};
-            xQueueSend(jpeg_queue, &chunk, portMAX_DELAY);
+    // The pinned encoder emits one complete JPEG and an end marker. Its queue
+    // cannot fill before join. Reclaim codec scratch space and the task stack
+    // before TCP allocates its receive task from internal RAM.
+    encoder_thread_.join();
+    log_memory("encode_done");
+
+    auto drain_jpeg_queue = [jpeg_queue]() {
+        JpegChunk chunk;
+        while (xQueueReceive(jpeg_queue, &chunk, portMAX_DELAY) == pdPASS) {
+            if (chunk.data != nullptr) {
+                heap_caps_free(chunk.data);
+            } else {
+                break;
+            }
         }
-    });
+        vQueueDelete(jpeg_queue);
+    };
 
+    JpegChunk first_chunk;
+    if (!encoded || xQueuePeek(jpeg_queue, &first_chunk, 0) != pdPASS ||
+        first_chunk.data == nullptr || first_chunk.len == 0) {
+        drain_jpeg_queue();
+        return std::unexpected("Failed to encode image to JPEG");
+    }
+    log_memory("http_open");
+
+    auto network = Board::GetInstance().GetNetwork();
+    auto http = network->CreateHttp(3);
+    if (!http) {
+        drain_jpeg_queue();
+        return std::unexpected("Could not create the image HTTP client");
+    }
+    http->SetTimeout(15000);
     // 构造multipart/form-data请求体
     std::string boundary = "----ESP32_CAMERA_BOUNDARY";
-    std::string body;
-    body += "--" + boundary + "\r\n";
-    body += "Content-Disposition: form-data; name=\"question\"\r\n\r\n";
-    body += question + "\r\n";
-    body += "--" + boundary + "\r\n";
-    body += "Content-Disposition: form-data; name=\"file\"; filename=\"camera.jpg\"\r\n";
-    body += "Content-Type: image/jpeg\r\n\r\n";
 
-    // 服务器不支持分块上传，先收集完整JPEG再以Content-Length发送
+    // 配置HTTP客户端，使用分块传输编码
+    http->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
+    http->SetHeader("Client-Id", Board::GetInstance().GetUuid().c_str());
+    if (!explain_token_.empty()) {
+        http->SetHeader("Authorization", "Bearer " + explain_token_);
+    }
+    http->SetHeader("Content-Type", "multipart/form-data; boundary=" + boundary);
+    http->SetHeader("Transfer-Encoding", "chunked");
+    if (auto opened = http->Open("POST", explain_url_); !opened) {
+        ESP_LOGE(TAG, "Failed to connect to explain URL: %s", opened.error().ToString().c_str());
+        log_memory("http_open_failed");
+        drain_jpeg_queue();
+        return std::unexpected("Failed to connect to explain URL");
+    }
+    log_memory("http_connected");
+
+    auto write_or_fail = [&http](const char* data, size_t size) -> bool {
+        if (auto written = http->Write(data, size); !written || (size > 0 && *written <= 0)) {
+            ESP_LOGE(TAG, "Failed to upload photo");
+            return true;
+        }
+        return false;
+    };
+
+    {
+        // 第一块：question字段
+        std::string question_field;
+        question_field += "--" + boundary + "\r\n";
+        question_field += "Content-Disposition: form-data; name=\"question\"\r\n";
+        question_field += "\r\n";
+        question_field += question + "\r\n";
+        if (write_or_fail(question_field.c_str(), question_field.size())) {
+            drain_jpeg_queue();
+            http->Close();
+            return std::unexpected("Failed to upload photo");
+        }
+    }
+    {
+        // 第二块：文件字段头部
+        std::string file_header;
+        file_header += "--" + boundary + "\r\n";
+        file_header += "Content-Disposition: form-data; name=\"file\"; filename=\"camera.jpg\"\r\n";
+        file_header += "Content-Type: image/jpeg\r\n";
+        file_header += "\r\n";
+        if (write_or_fail(file_header.c_str(), file_header.size())) {
+            drain_jpeg_queue();
+            http->Close();
+            return std::unexpected("Failed to upload photo");
+        }
+    }
+
+    // 第三块：JPEG数据
+    size_t total_sent = 0;
     bool saw_terminator = false;
-    size_t jpeg_size = 0;
     while (true) {
         JpegChunk chunk;
         if (xQueueReceive(jpeg_queue, &chunk, portMAX_DELAY) != pdPASS) {
@@ -1051,32 +1125,36 @@ std::expected<std::string, std::string> EspVideo::Explain(const std::string& que
         }
         if (chunk.data == nullptr) {
             saw_terminator = true;
-            break;
+            break;  // The last chunk
         }
-        body.append(reinterpret_cast<const char*>(chunk.data), chunk.len);
-        jpeg_size += chunk.len;
+        const bool write_failed = write_or_fail((const char*)chunk.data, chunk.len);
         heap_caps_free(chunk.data);
+        if (write_failed) {
+            drain_jpeg_queue();
+            http->Close();
+            return std::unexpected("Failed to upload photo");
+        }
+        total_sent += chunk.len;
     }
-    encoder_thread_.join();
+    // 清理队列
     vQueueDelete(jpeg_queue);
 
-    if (!saw_terminator || jpeg_size == 0) {
+    if (!saw_terminator || total_sent == 0) {
         ESP_LOGE(TAG, "JPEG encoder failed or produced empty output");
         return std::unexpected("Failed to encode image to JPEG");
     }
-    body += "\r\n--" + boundary + "--\r\n";
 
-    auto network = Board::GetInstance().GetNetwork();
-    auto http = network->CreateHttp(3);
-    http->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
-    http->SetHeader("Client-Id", Board::GetInstance().GetUuid().c_str());
-    if (!token.empty()) {
-        http->SetHeader("Authorization", "Bearer " + token);
+    {
+        // 第四块：multipart尾部
+        std::string multipart_footer;
+        multipart_footer += "\r\n--" + boundary + "--\r\n";
+        if (write_or_fail(multipart_footer.c_str(), multipart_footer.size())) {
+            http->Close();
+            return std::unexpected("Failed to upload photo");
+        }
     }
-    http->SetHeader("Content-Type", "multipart/form-data; boundary=" + boundary);
-    http->SetContent(std::move(body));
-    if (auto opened = http->Open("POST", url); !opened) {
-        ESP_LOGE(TAG, "Failed to upload photo: %s", opened.error().ToString().c_str());
+    // 结束块
+    if (write_or_fail("", 0)) {
         http->Close();
         return std::unexpected("Failed to upload photo");
     }
@@ -1093,14 +1171,26 @@ std::expected<std::string, std::string> EspVideo::Explain(const std::string& que
         return std::unexpected("Failed to upload photo");
     }
 
-    std::string result = http->ReadAll();
+    std::string result;
+    const int64_t deadline = esp_timer_get_time() + 30000000;
+    char buffer[512];
+    while (esp_timer_get_time() < deadline) {
+        const auto count = http->Read(buffer, sizeof(buffer));
+        if (!count || *count < 0 || static_cast<size_t>(*count) > sizeof(buffer) ||
+            result.size() + *count > 64 * 1024) {
+            http->Close();
+            return std::unexpected("Invalid or interrupted image service response");
+        }
+        if (*count == 0) {
+            http->Close();
+            if (result.empty())
+                return std::unexpected("Empty image service response");
+            ESP_LOGI(TAG, "Image explanation complete: jpeg_bytes=%u, response_bytes=%u",
+                     static_cast<unsigned>(total_sent), static_cast<unsigned>(result.size()));
+            return result;
+        }
+        result.append(buffer, *count);
+    }
     http->Close();
-
-    // Get remain task stack size
-    size_t remain_stack_size = uxTaskGetStackHighWaterMark(nullptr);
-    ESP_LOGI(
-        TAG,
-        "Explain image size=%d bytes, compressed size=%d, remain stack size=%d, question=%s\n%s",
-        (int)frame_.len, (int)jpeg_size, (int)remain_stack_size, question.c_str(), result.c_str());
-    return result;
+    return std::unexpected("Image service response timed out");
 }

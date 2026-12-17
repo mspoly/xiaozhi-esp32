@@ -8,15 +8,17 @@
 
 #define TAG "CoreS3AudioCodec"
 
-CoreS3AudioCodec::CoreS3AudioCodec(void* i2c_master_handle, int input_sample_rate, int output_sample_rate,
-    gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din,
-    uint8_t aw88298_addr, uint8_t es7210_addr, bool input_reference) {
+CoreS3AudioCodec::CoreS3AudioCodec(void* i2c_master_handle, int input_sample_rate,
+                                   int output_sample_rate, gpio_num_t mclk, gpio_num_t bclk,
+                                   gpio_num_t ws, gpio_num_t dout, gpio_num_t din,
+                                   uint8_t aw88298_addr, uint8_t es7210_addr, bool input_reference,
+                                   float input_gain) {
     duplex_ = true; // 是否双工
     input_reference_ = input_reference; // 是否使用参考输入，实现回声消除
     input_channels_ = input_reference_ ? 2 : 1; // 输入通道数
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
-    input_gain_ = 30;
+    input_gain_ = input_gain;
 
     CreateDuplexChannels(mclk, bclk, ws, dout, din);
 
@@ -47,7 +49,7 @@ CoreS3AudioCodec::CoreS3AudioCodec(void* i2c_master_handle, int input_sample_rat
     aw88298_cfg.reset_pin = GPIO_NUM_NC;
     aw88298_cfg.hw_gain.pa_voltage = 5.0;
     aw88298_cfg.hw_gain.codec_dac_voltage = 3.3;
-    aw88298_cfg.hw_gain.pa_gain = 1;
+    aw88298_cfg.hw_gain.pa_gain = 8;
     out_codec_if_ = aw88298_codec_new(&aw88298_cfg);
     assert(out_codec_if_ != NULL);
 
@@ -108,7 +110,6 @@ void CoreS3AudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gp
     };
     ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_handle_, &rx_handle_));
 
-    // Match the four 16-bit RX slots on the shared BCLK and WS.
     i2s_std_config_t std_cfg = {
         .clk_cfg = {
             .sample_rate_hz = (uint32_t)output_sample_rate_,
@@ -117,11 +118,11 @@ void CoreS3AudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gp
             .mclk_multiple = I2S_MCLK_MULTIPLE_256
         },
         .slot_cfg = {
-            .data_bit_width = I2S_DATA_BIT_WIDTH_32BIT,
+            .data_bit_width = I2S_DATA_BIT_WIDTH_16BIT,
             .slot_bit_width = I2S_SLOT_BIT_WIDTH_AUTO,
             .slot_mode = I2S_SLOT_MODE_STEREO,
             .slot_mask = I2S_STD_SLOT_BOTH,
-            .ws_width = I2S_DATA_BIT_WIDTH_32BIT,
+            .ws_width = I2S_DATA_BIT_WIDTH_16BIT,
             .ws_pol = false,
             .bit_shift = true,
             .left_align = true,
@@ -218,7 +219,7 @@ void CoreS3AudioCodec::EnableOutput(bool enable) {
         return;
     }
     if (enable) {
-        // Standard I2S uses two 32-bit slots per frame for mono playback.
+        // Four 16-bit RX slots share 64 BCLK/frame with two 32-bit TX slots.
         esp_codec_dev_sample_info_t fs = {
             .bits_per_sample = 32,
             .channel = 1,
@@ -242,22 +243,22 @@ int CoreS3AudioCodec::Read(int16_t* dest, int samples) {
 }
 
 int CoreS3AudioCodec::Write(const int16_t* data, int samples) {
-    if (!output_enabled_) {
+    if (!output_enabled_ || samples <= 0)
         return 0;
-    }
 
-    // Put signed PCM16 in the high 16 bits without shifting a negative value.
+    // The audio service supplies signed PCM16. Expand into the high 16 bits
+    // of PCM32 without shifting a negative value or allocating per packet.
+    // Feed one 10 ms DMA frame per write instead of many smaller fragments.
     std::array<int32_t, AUDIO_CODEC_DMA_FRAME_NUM> output;
     int written = 0;
     while (written < samples) {
         const int count = std::min(samples - written, static_cast<int>(output.size()));
-        for (int i = 0; i < count; ++i) {
+        for (int i = 0; i < count; ++i)
             output[i] = static_cast<int32_t>(data[written + i]) * 65536;
-        }
         const int result = esp_codec_dev_write(output_dev_, output.data(), count * sizeof(int32_t));
         if (result != ESP_CODEC_DEV_OK) {
             ESP_ERROR_CHECK_WITHOUT_ABORT(result);
-            break;
+            return written;
         }
         written += count;
     }

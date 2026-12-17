@@ -3,7 +3,7 @@
 
 #include <lvgl.h>
 #include <memory>
-#include <optional>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -20,16 +20,7 @@ struct JpegChunk {
 };
 
 class EspVideo : public Camera {
-public:
-    struct Orientation {
-        bool hmirror;
-        bool vflip;
-    };
-    using SensorOrientationCallback = std::optional<Orientation> (*)(uint16_t sensor_pid);
-
-private:
-    void ConfigureOrientation(SensorOrientationCallback callback);
-
+protected:
     struct FrameBuffer {
         uint8_t* data = nullptr;
         size_t len = 0;
@@ -37,6 +28,10 @@ private:
         uint16_t height = 0;
         v4l2_pix_fmt_t format = 0;
     } frame_;
+    std::recursive_mutex capture_mutex_;
+    bool CaptureFrame(bool preview, int discard_frames);
+
+private:
     v4l2_pix_fmt_t sensor_format_ = 0;
 #ifdef CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
     uint16_t sensor_width_ = 0;
@@ -54,9 +49,7 @@ private:
     std::thread encoder_thread_;
 
 public:
-    // Board defaults are applied before streaming; explicit mirror configuration takes precedence.
-    EspVideo(const esp_video_init_config_t& config,
-             SensorOrientationCallback orientation_callback = nullptr);
+    EspVideo(const esp_video_init_config_t& config);
     ~EspVideo() override;
 
     virtual void SetExplainUrl(const std::string& url, const std::string& token);
@@ -65,7 +58,4 @@ public:
     virtual bool SetHMirror(bool enabled) override;
     virtual bool SetVFlip(bool enabled) override;
     virtual std::expected<std::string, std::string> Explain(const std::string& question) override;
-    std::expected<std::string, std::string> Explain(const std::string& question,
-                                                    const std::string& url,
-                                                    const std::string& token) override;
 };

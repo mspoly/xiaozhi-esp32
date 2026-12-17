@@ -1,4 +1,7 @@
 #include "application.h"
+#include <hal/hal.h>
+#include <hal/openai_protocol.h>
+#include <hal/hal_openai.h>
 #include "assets.h"
 #include "assets/lang_config.h"
 #include "audio_codec.h"
@@ -16,7 +19,6 @@
 #include <esp_log.h>
 #include <arpa/inet.h>
 #include <cJSON.h>
-#include <algorithm>
 #include <cstring>
 #include <limits>
 
@@ -53,10 +55,6 @@ Application::~Application() {
     if (clock_timer_handle_ != nullptr) {
         esp_timer_stop(clock_timer_handle_);
         esp_timer_delete(clock_timer_handle_);
-    }
-    if (startup_wake_word_hint_timer_ != nullptr) {
-        esp_timer_stop(startup_wake_word_hint_timer_);
-        esp_timer_delete(startup_wake_word_hint_timer_);
     }
     vEventGroupDelete(event_group_);
 }
@@ -98,15 +96,6 @@ void Application::Initialize() {
     };
     audio_service_.SetCallbacks(callbacks);
 
-    // Load local fonts, images and speech models before starting the network. A pending
-    // update must finish first: these resources can reference the partition being rewritten.
-    {
-        Settings settings("assets", false);
-        if (settings.GetString("download_url").empty()) {
-            CheckAssetsVersion();
-        }
-    }
-
     // Add state change listeners
     state_machine_.AddStateChangeListener([this](DeviceState old_state, DeviceState new_state) {
         xEventGroupSetBits(event_group_, MAIN_EVENT_STATE_CHANGED);
@@ -119,11 +108,6 @@ void Application::Initialize() {
     auto& mcp_server = McpServer::GetInstance();
     mcp_server.AddCommonTools();
     mcp_server.AddUserOnlyTools();
-    // Registration is complete here, so this is the only place the whole inventory exists.
-    // It is logged because a server that accepts a bounded number of tools drops the rest
-    // quietly: the only sign on this device was an alert at boot and a sad face, which is
-    // easy to see and hard to connect to a tool list.
-    mcp_server.LogToolInventory();
 
     // Set network event callback for UI updates and network state handling
     board.SetNetworkEventCallback([this](NetworkEvent event, const std::string& data) {
@@ -201,8 +185,7 @@ void Application::Run() {
         MAIN_EVENT_VAD_CHANGE | MAIN_EVENT_CLOCK_TICK | MAIN_EVENT_ERROR |
         MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_TOGGLE_CHAT |
         MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_ACTIVATION_DONE |
-        MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_STARTUP_HINT_TIMEOUT |
-        MAIN_EVENT_PROTOCOL_PENDING;
+        MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED;
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
@@ -257,10 +240,6 @@ void Application::Run() {
             HandleStopListeningEvent();
         }
 
-        if ((bits & MAIN_EVENT_PROTOCOL_PENDING) && protocol_) {
-            protocol_->ProcessPending();
-        }
-
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
@@ -307,10 +286,6 @@ void Application::Run() {
                 // SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(1000));
             }
         }
-        if (bits & MAIN_EVENT_STARTUP_HINT_TIMEOUT) {
-            HideStartupWakeWordHint();
-        }
-        ShowStartupWakeWordHint();
     }
 }
 
@@ -370,10 +345,6 @@ void Application::HandleActivationDoneEvent() {
     // that alert with the "ready" UI/sound — the main loop can process both
     // events back-to-back because the activation task is lower priority.
     const bool has_error = !last_error_message_.empty();
-    if (!startup_completed_) {
-        startup_completed_ = true;
-        pending_startup_wake_word_hint_ = !has_error;
-    }
     if (!has_error) {
         auto display = Board::GetInstance().GetDisplay();
         std::string message = std::string(Lang::Strings::VERSION) + ota_->GetCurrentVersion();
@@ -388,23 +359,24 @@ void Application::HandleActivationDoneEvent() {
 
     if (!has_error) {
         Schedule([this]() {
-            // Play the success sound to indicate the device is ready
+            // Play the success sound and stay in Idle standby: wake-word
+            // detection is already enabled by the Idle state handler, and
+            // long-press also starts listening. Do not auto-open a
+            // listening window on boot (EK request, 2026-12-18).
             audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
         });
     }
 }
 
 void Application::ActivationTask() {
-    // Create OTA object for activation process
+    // Create OTA object for local version state only (no remote Xiaozhi/M5Stack AI server activation)
     ota_ = std::make_unique<Ota>();
+    ota_->MarkCurrentVersionValid();
 
-    // Check for new assets version
+    // Check and apply local assets partition (fonts, wake word models)
     CheckAssetsVersion();
 
-    // Check for new firmware version
-    CheckNewVersion();
-
-    // Initialize the protocol
+    // Initialize OpenAI protocol directly without signing into original AI server
     InitializeProtocol();
 
     // Signal completion to main loop
@@ -468,19 +440,13 @@ void Application::CheckAssetsVersion() {
     // Apply assets
     assets.Apply();
     display->SetChatMessage("system", "");
-    // "robot_2" is declared only by a board shipping its own pack: esp-vocat maps it to
-    // neutral.eaf, and the rgb-matrix display special-cases the string. None of the shared
-    // esp_emote_assets packs (320_240, 360_360, 1024_600) declares it, so on every board that
-    // uses one this call fails, logs two errors and leaves whatever face was already up.
-    // Fall back to an emotion all three packs do declare.
-    if (!display->SetEmotion("robot_2")) {
-        display->SetEmotion("neutral");
-    }
+    display->SetEmotion("robot_2");
 }
 
 void Application::CheckNewVersion() {
     const int MAX_RETRY = 10;
     int retry_count = 0;
+    int challenge_rounds = 0;
     int retry_delay = 10;  // Initial retry delay in seconds
 
     auto& board = Board::GetInstance();
@@ -538,15 +504,18 @@ void Application::CheckNewVersion() {
 
         // No new version, mark the current version as valid
         ota_->MarkCurrentVersionValid();
-        if (!ota_->HasActivationCode() && !ota_->HasActivationChallenge()) {
+        if (ota_->RequiresAppBinding()) {
+            GetHAL().requestAppSetup();
+        }
+        if (!ota_->HasActivationChallenge()) {
             // Exit the loop if done checking new version
             break;
         }
 
         display->SetStatus(Lang::Strings::ACTIVATION);
-        // Activation code is shown to the user and waiting for the user to input
-        if (ota_->HasActivationCode()) {
-            ShowActivationCode(ota_->GetActivationCode(), ota_->GetActivationMessage());
+        // Keep automatic device authentication bounded; manual binding uses the App.
+        if (++challenge_rounds > 3) {
+            GetHAL().requestAppSetup();
         }
 
         // This will block the loop until the activation is done or timeout
@@ -574,14 +543,8 @@ void Application::InitializeProtocol() {
 
     display->SetStatus(Lang::Strings::LOADING_PROTOCOL);
 
-    if (ota_->HasMqttConfig()) {
-        protocol_ = std::make_unique<MqttProtocol>();
-    } else if (ota_->HasWebsocketConfig()) {
-        protocol_ = std::make_unique<WebsocketProtocol>();
-    } else {
-        ESP_LOGW(TAG, "No protocol specified in the OTA config, using MQTT");
-        protocol_ = std::make_unique<MqttProtocol>();
-    }
+    // Use OpenAI API directly for Agent.ai voice and responses
+    protocol_ = std::make_unique<OpenaiProtocol>();
 
     protocol_->OnConnected([this]() { DismissAlert(); });
 
@@ -668,11 +631,22 @@ void Application::InitializeProtocol() {
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
-                        if (listening_mode_ == kListeningModeManualStop) {
+                        if (hal_openai::consume_goodbye_request()) {
+                            // Goodbye/standby (2026-12-18): reply finished,
+                            // close the channel and wait for wake word /
+                            // long-press instead of resuming listening.
+                            ESP_LOGI(TAG, "Goodbye requested: going to standby");
+                            if (protocol_) {
+                                protocol_->CloseAudioChannel(true);
+                            }
+                            SetDeviceState(kDeviceStateIdle);
+                        } else if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {
                             SetDeviceState(kDeviceStateListening);
                         }
+                    } else {
+                        hal_openai::clear_goodbye_request();
                     }
                 });
             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
@@ -747,9 +721,10 @@ void Application::InitializeProtocol() {
             if (cJSON_IsObject(payload)) {
                 CJsonStringUniquePtr payload_json(cJSON_PrintUnformatted(payload));
                 if (payload_json) {
-                    Schedule([this, display, payload_str = std::string(payload_json.get())]() {
-                        display->SetChatMessage("system", payload_str.c_str());
-                    });
+                    Schedule(
+                        [this, display, payload_str = std::string(payload_json.get())]() {
+                            display->SetChatMessage("system", payload_str.c_str());
+                        });
                 }
             } else {
                 ESP_LOGW(TAG, "Invalid custom message format: missing payload");
@@ -761,30 +736,6 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->Start();
-}
-
-void Application::ShowActivationCode(const std::string& code, const std::string& message) {
-    struct digit_sound {
-        char digit;
-        const std::string_view& sound;
-    };
-    static const std::array<digit_sound, 10> digit_sounds{
-        {digit_sound{'0', Lang::Sounds::OGG_0}, digit_sound{'1', Lang::Sounds::OGG_1},
-         digit_sound{'2', Lang::Sounds::OGG_2}, digit_sound{'3', Lang::Sounds::OGG_3},
-         digit_sound{'4', Lang::Sounds::OGG_4}, digit_sound{'5', Lang::Sounds::OGG_5},
-         digit_sound{'6', Lang::Sounds::OGG_6}, digit_sound{'7', Lang::Sounds::OGG_7},
-         digit_sound{'8', Lang::Sounds::OGG_8}, digit_sound{'9', Lang::Sounds::OGG_9}}};
-
-    // This sentence uses 9KB of SRAM, so we need to wait for it to finish
-    Alert(Lang::Strings::ACTIVATION, message.c_str(), "link", Lang::Sounds::OGG_ACTIVATION);
-
-    for (const auto& digit : code) {
-        auto it = std::find_if(digit_sounds.begin(), digit_sounds.end(),
-                               [digit](const digit_sound& ds) { return ds.digit == digit; });
-        if (it != digit_sounds.end()) {
-            audio_service_.PlaySound(it->sound);
-        }
-    }
 }
 
 void Application::Alert(const char* status, const char* message, const char* emotion,
@@ -871,6 +822,7 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
         if (!protocol_->OpenAudioChannel()) {
             // Return to idle so the device is not stuck in the connecting
             // state (not every failure path reports a network error)
+            board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
             SetDeviceState(kDeviceStateIdle);
             return;
         }
@@ -1008,6 +960,7 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
             // Return to idle so the device is not stuck in the connecting
             // state (not every failure path reports a network error), and
             // wake word detection is re-enabled by the idle state handler.
+            board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
             SetDeviceState(kDeviceStateIdle);
             return;
         }
@@ -1054,7 +1007,8 @@ void Application::HandleStateChangedEvent() {
                 display->SetEmotion(
                     "neutral");  // Then set emotion (wechat mode checks child count)
             }
-            audio_service_.EnableVoiceProcessing(false);
+            // Keep voice processing active in idle so custom wake-word name detection works alongside WakeNet
+            audio_service_.EnableVoiceProcessing(true);
             audio_service_.EnableWakeWordDetection(true);
             break;
         case kDeviceStateConnecting:
@@ -1066,30 +1020,27 @@ void Application::HandleStateChangedEvent() {
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
 
-            // Make sure the audio processor is running
-            if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
-                // For auto mode, wait for the playback queue to drain before enabling
-                // voice processing. This prevents audio truncation when STOP arrives
-                // late due to network jitter. Instead of blocking the main loop here,
-                // defer the start until MAIN_EVENT_PLAYBACK_DRAINED arrives.
-                if (listening_mode_ == kListeningModeAutoStop && !audio_service_.IsPlaybackIdle()) {
-                    pending_listening_start_ = true;
-                } else {
-                    StartListeningAudio();
-                }
+            // Always send start-listening: voice processing is already running in idle
+            // for custom wake-word detection, so IsAudioProcessorRunning() can't gate this.
+            // For auto mode, wait for the playback queue to drain before enabling
+            // voice processing. This prevents audio truncation when STOP arrives
+            // late due to network jitter. Instead of blocking the main loop here,
+            // defer the start until MAIN_EVENT_PLAYBACK_DRAINED arrives.
+            if (listening_mode_ == kListeningModeAutoStop && !audio_service_.IsPlaybackIdle()) {
+                pending_listening_start_ = true;
             } else {
-                ConfigureWakeWordForListening();
+                StartListeningAudio();
             }
             break;
         case kDeviceStateSpeaking:
             display->SetStatus(Lang::Strings::SPEAKING);
-
-            if (listening_mode_ != kListeningModeRealtime) {
-                audio_service_.EnableVoiceProcessing(false);
-                // Only AFE wake word can be detected in speaking mode
-                audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+            // Pause microphone input and AFE/WakeNet neural net during speech playback
+            // so CPU & PSRAM bandwidth are 100% dedicated to glitch-free audio output.
+            audio_service_.EnableVoiceProcessing(false);
+            audio_service_.EnableWakeWordDetection(false);
+            if (audio_service_.IsPlaybackIdle()) {
+                audio_service_.ResetDecoder();
             }
-            audio_service_.ResetDecoder();
             break;
         case kDeviceStateNotifying:
             display->SetStatus(Lang::Strings::SPEAKING);
@@ -1104,86 +1055,6 @@ void Application::HandleStateChangedEvent() {
             // Do nothing
             break;
     }
-}
-
-void Application::ShowStartupWakeWordHint() {
-    // A coalesced activation/state event can queue another idle UI cleanup.
-    // Wait for it before adding the hint, or ClearChatMessages() would erase it.
-    if (!pending_startup_wake_word_hint_ ||
-        (xEventGroupGetBits(event_group_) & MAIN_EVENT_STATE_CHANGED)) {
-        return;
-    }
-    pending_startup_wake_word_hint_ = false;
-    const auto state = GetDeviceState();
-    const bool wake_word_running = audio_service_.IsWakeWordRunning();
-    if (state != kDeviceStateIdle || !last_error_message_.empty() || !wake_word_running) {
-        ESP_LOGI(TAG, "Startup wake word hint skipped (state=%d, wake word running=%d, error=%d)",
-                 static_cast<int>(state), wake_word_running, !last_error_message_.empty());
-        return;
-    }
-
-    std::string words;
-    // The configured phrase belongs to a specific model. A replacement assets
-    // package can load a different one, and the hint must not advertise a
-    // phrase the device no longer answers to.
-    const bool display_name_matches_model =
-        CONFIG_WAKE_WORD_MODEL_ID[0] == '\0' ||
-        audio_service_.GetWakeWordModelName() == CONFIG_WAKE_WORD_MODEL_ID;
-    if (CONFIG_WAKE_WORD_DISPLAY_NAME[0] != '\0' && display_name_matches_model) {
-        // A human-readable phrase configured at build time. The words parsed
-        // from the model metadata are internal identifiers for recent models.
-        words = CONFIG_WAKE_WORD_DISPLAY_NAME;
-    } else {
-        const auto wake_words = audio_service_.GetWakeWords();
-        for (auto it = wake_words.begin(); it != wake_words.end(); ++it) {
-            if (it->empty() || std::find(wake_words.begin(), it, *it) != it) {
-                continue;
-            }
-            if (!words.empty()) {
-                words += " / ";
-            }
-            words += *it;
-        }
-    }
-    if (words.empty()) {
-        ESP_LOGW(TAG, "Startup wake word hint skipped: no available wake words");
-        return;
-    }
-    std::string message = Lang::Strings::WAKE_WORD_HINT;
-    const auto placeholder = message.find("%s");
-    if (placeholder == std::string::npos) {
-        ESP_LOGE(TAG, "Startup wake word hint skipped: invalid message template");
-        return;
-    }
-    message.replace(placeholder, 2, words);
-    if (startup_wake_word_hint_timer_ == nullptr) {
-        esp_timer_create_args_t timer_args = {
-            .callback =
-                [](void* arg) {
-                    auto app = static_cast<Application*>(arg);
-                    xEventGroupSetBits(app->event_group_, MAIN_EVENT_STARTUP_HINT_TIMEOUT);
-                },
-            .arg = this,
-            .dispatch_method = ESP_TIMER_TASK,
-            .name = "startup_hint",
-            .skip_unhandled_events = false,
-        };
-        ESP_ERROR_CHECK(esp_timer_create(&timer_args, &startup_wake_word_hint_timer_));
-    }
-    ESP_LOGI(TAG, "Startup wake word hint: %s", message.c_str());
-    Board::GetInstance().GetDisplay()->SetChatMessage("assistant", message.c_str());
-    startup_wake_word_hint_message_ = std::move(message);
-    ESP_ERROR_CHECK(esp_timer_start_once(startup_wake_word_hint_timer_, 5000 * 1000));
-}
-
-void Application::HideStartupWakeWordHint() {
-    if (startup_wake_word_hint_message_.empty()) {
-        return;
-    }
-    // A conversation or alert may have replaced the hint while its timer was running.
-    Board::GetInstance().GetDisplay()->RemoveChatMessage("assistant",
-                                                         startup_wake_word_hint_message_.c_str());
-    startup_wake_word_hint_message_.clear();
 }
 
 void Application::StartListeningAudio() {
